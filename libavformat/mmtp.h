@@ -84,9 +84,14 @@ int ff_mmtp_parse_packet(MMTPContext *ctx, const uint8_t *buf, int size,
 int ff_mmtp_flush(MMTPContext *ctx);
 
 /**
- * Forget partial units and MPU state, e.g. after a seek.
+ * Forget what was read but not queued, when the input was moved. The MPU
+ * timestamps read so far and the reference time are kept.
+ *
+ * @param seek nonzero if streams that were timed stay so, their untimed
+ *             access units being dropped; zero for a read that stands for
+ *             itself, from the start of the input or over its end
  */
-void ff_mmtp_reset_state(MMTPContext *ctx);
+void ff_mmtp_reset_state(MMTPContext *ctx, int seek);
 
 /**
  * Set the time that the 32-bit delivery times of the MMTP packet headers,
@@ -99,6 +104,17 @@ void ff_mmtp_reset_state(MMTPContext *ctx);
  *             presentation time is read
  */
 void ff_mmtp_set_reference_time(MMTPContext *ctx, int64_t time);
+
+/**
+ * Get the position of the last access unit dropped since
+ * ff_mmtp_reset_state() for want of the timestamps of its MPU, as when they
+ * were sent before the place the read began.
+ *
+ * @param stream_index the stream, or a negative number for the greatest
+ *                     position among all streams
+ * @return the position, or -1 if none was dropped
+ */
+int64_t ff_mmtp_untimed_pos(const MMTPContext *ctx, int stream_index);
 
 /** Free a parser and set *ctx to NULL. */
 void ff_mmtp_parse_close(MMTPContext **ctx);

@@ -101,13 +101,14 @@ typedef struct MMTPStream {
 
     int      au_index_lost;    ///< a loss in this MPU, AU indices may be off
     int      au_untimed;       ///< the AU being assembled gets no timestamps
-    int      was_timed;        ///< a timed AU was queued since the start or the last reset
+    int      was_timed;        ///< a timed AU was queued; a reset for a seek keeps it
     PacketList held;           ///< AUs waiting for the timestamp of their MPU, each
                                ///< with its AU index in pts and its MPU in dts
     int      nb_held;          ///< packets in held, at most MMTP_MAX_AU
     int      held_base;        ///< those of them from MPUs before the current one
     int64_t  au_pos;           ///< position of the AU being assembled
     int64_t  pos;              ///< position of the data unit being read
+    int64_t  untimed_pos;      ///< see ff_mmtp_untimed_pos()
 
     int      ttml_tmd;         ///< ARIB time control mode, -1 if unknown
     int      ttml_compressed;  ///< ARIB compression type, nonzero if compressed

@@ -266,6 +266,7 @@ static MMTPStream *get_stream(MMTPContext *ctx, uint16_t packet_id,
     ms->st        = st;
     ms->packet_id = packet_id;
     ms->pos       = -1;
+    ms->untimed_pos = -1;
     ms->ttml_tmd  = -1;
     ms->next      = ctx->streams;
     ctx->streams  = ms;
@@ -503,6 +504,10 @@ static int release_held(MMTPContext *ctx, MMTPStream *ms, int all)
         }
         timed = pkt->dts != AV_NOPTS_VALUE || pkt->pts != AV_NOPTS_VALUE;
         if (!timed && ms->was_timed) {
+            /* one that lost its index is not reported: reading the input
+             * before it would not time it */
+            if (au >= 0)
+                ms->untimed_pos = pkt->pos;
             av_packet_unref(pkt);
             continue;
         }
@@ -1107,10 +1112,11 @@ int ff_mmtp_queue_packet(MMTPContext *ctx, MMTPStream *ms,
  * are not known yet are held, at most MMTP_MAX_AU of them, until an MPT
  * brings them or, for audio, a later MPU has some, see keep_held(). Once the
  * stream has been timed, an AU that cannot be is dropped: libavformat would
- * extrapolate its timestamps.
+ * extrapolate its timestamps or take them from another stream.
  *
  * @param pkt taken over, also on failure
- * @param au  its index in decoding order, MMTP_AU_MPU_TIME, or -1 for no timestamps
+ * @param au  its index in decoding order, MMTP_AU_MPU_TIME, or -1 for no
+ *            timestamps
  */
 static int queue_au(MMTPContext *ctx, MMTPStream *ms, AVPacket *pkt, int au)
 {
@@ -1134,6 +1140,7 @@ static int queue_au(MMTPContext *ctx, MMTPStream *ms, AVPacket *pkt, int au)
     if (au >= 0)
         au_timestamps(ms, ms->mpu_seq, au, &pts, &dts);
     if (pts == AV_NOPTS_VALUE && dts == AV_NOPTS_VALUE && ms->was_timed) {
+        ms->untimed_pos = ms->pos;
         av_packet_unref(pkt);
         return 0;
     }
@@ -1658,7 +1665,7 @@ int ff_mmtp_parse_packet(MMTPContext *ctx, const uint8_t *buf, int size,
     return 0;
 }
 
-void ff_mmtp_reset_state(MMTPContext *ctx)
+void ff_mmtp_reset_state(MMTPContext *ctx, int seek)
 {
     for (FragmentAssembler *frag = ctx->assembler; frag; frag = frag->next) {
         frag->state = FRAG_INIT;
@@ -1670,13 +1677,17 @@ void ff_mmtp_reset_state(MMTPContext *ctx)
         ms->mpu_seq           = 0;
         ms->au_count          = 0;
         ms->au_index_lost     = 0;
-        ms->was_timed         = 0;
+        /* after a seek a timed stream stays so, and its AUs that cannot be
+         * timed are dropped, see queue_au() */
+        if (!seek)
+            ms->was_timed     = 0;
         ff_packet_list_free(&ms->held);
         ms->nb_held           = 0;
         ms->held_base         = 0;
         ms->started_mpu       = 0;
         ms->in_sample         = 0;
         ms->pos               = -1;
+        ms->untimed_pos       = -1;
         ms->au_open           = 0;
         ms->au_size           = 0;
         ms->nal_open          = 0;
@@ -1686,6 +1697,16 @@ void ff_mmtp_reset_state(MMTPContext *ctx)
 void ff_mmtp_set_reference_time(MMTPContext *ctx, int64_t time)
 {
     ctx->ref_time = time;
+}
+
+int64_t ff_mmtp_untimed_pos(const MMTPContext *ctx, int stream_index)
+{
+    int64_t pos = -1;
+
+    for (const MMTPStream *ms = ctx->streams; ms; ms = ms->next)
+        if (stream_index < 0 || ms->st->index == stream_index)
+            pos = FFMAX(pos, ms->untimed_pos);
+    return pos;
 }
 
 void ff_mmtp_parse_close(MMTPContext **pctx)

@@ -69,6 +69,12 @@ enum {
 #define RESYNC_WINDOW 4096
 #define MAX_RESYNC    (65536 + RESYNC_WINDOW)
 
+/* how far a timestamp search steps back for the timestamps of an MPU, first
+ * sent up to 2.7 s before its decoding time (ARIB TR-B39 Vol. 7, 5.4.2): the
+ * first step, and a limit above 2.7 s of the fastest TLV stream, 113 Mbit/s */
+#define SEARCH_BACK     (64 << 10)
+#define MAX_SEARCH_BACK (64 << 20)
+
 /* bytes at the end of the file read for the duration, the short tail first */
 #define TAIL_SCAN_MIN (8 << 20)
 #define TAIL_SCAN_MAX (32 << 20)
@@ -337,13 +343,17 @@ static int read_compressed_ip_packet(AVFormatContext *s, const uint8_t *buf,
     return ff_mmtp_parse_packet(flow->mmtp, buf, size, pos, flags);
 }
 
-/** Forget what was read but not returned yet. */
-static void reset_flows(AVFormatContext *s)
+/**
+ * Forget what was read but not returned yet.
+ *
+ * @param seek as for ff_mmtp_reset_state()
+ */
+static void reset_flows(AVFormatContext *s, int seek)
 {
     TLVContext *tlv = s->priv_data;
 
     for (TLVFlow *flow = tlv->flows; flow; flow = flow->next)
-        ff_mmtp_reset_state(flow->mmtp);
+        ff_mmtp_reset_state(flow->mmtp, seek);
     ff_packet_list_free(&tlv->queue);
     ff_packet_list_free(&tlv->held);
     tlv->nb_held = 0;
@@ -472,10 +482,12 @@ static int resync(AVFormatContext *s)
                 return AVERROR_EOF;
             tlv->last_pos     = pos;
             tlv->resync_fails = 0;
+            /* the wider window is only for the first packet after a move */
+            tlv->resync_size  = RESYNC_WINDOW;
             /* past damaged data the MMTP sequence numbers show what was
-             * lost; after a move of the input nothing carries over */
+             * lost; after a move of the input no partial unit carries over */
             if (start != tlv->resync_from)
-                reset_flows(s);
+                reset_flows(s, 1);
             tlv->resync_from = -1;
             return 0;
         }
@@ -610,7 +622,7 @@ static int read_queued(AVFormatContext *s, AVPacket *pkt)
 
     /* the input was moved: what is queued belongs to the old position */
     if (tlv->queue.head && avio_tell(s->pb) != tlv->queue_end)
-        reset_flows(s);
+        reset_flows(s, 1);
 
     while (!tlv->queue.head) {
         int ret;
@@ -741,7 +753,7 @@ static int64_t scan_end_time(AVFormatContext *s, int64_t pos, int64_t pos_limit,
     tlv->last_pos    = -1;
     tlv->resync_size = MAX_RESYNC;
     tlv->parse_flags = flags | MMTP_PARSE_SCAN;
-    reset_flows(s);
+    reset_flows(s, 0);
     set_reference_time(s, AV_NOPTS_VALUE);
 
     /* through the end of the file, where the last access units come out; a
@@ -823,7 +835,7 @@ static int mmttlv_read_header(AVFormatContext *s)
     if ((pos = avio_seek(s->pb, start, SEEK_SET)) < 0)
         return pos;
     tlv->last_pos = -1;
-    reset_flows(s);
+    reset_flows(s, 0);
     /* the pass above left the time of where it ended as the reference */
     set_reference_time(s, AV_NOPTS_VALUE);
     nb_first = s->nb_streams;
@@ -890,7 +902,7 @@ rewind:
     if ((pos = avio_seek(s->pb, start, SEEK_SET)) < 0)
         return pos;
     tlv->last_pos = -1;
-    reset_flows(s);
+    reset_flows(s, 0);
     /* at the start of the input the reference time is the time origin */
     set_reference_time(s, tlv->first_pts);
     return 0;
@@ -912,14 +924,189 @@ static int mmttlv_read_close(AVFormatContext *s)
     return 0;
 }
 
+/**
+ * Whether a parser dropped an access unit of the stream at or after pos for
+ * want of timestamps.
+ */
+static int untimed_from(AVFormatContext *s, int stream_index, int64_t pos)
+{
+    TLVContext *tlv = s->priv_data;
+
+    for (TLVFlow *flow = tlv->flows; flow; flow = flow->next)
+        if (ff_mmtp_untimed_pos(flow->mmtp, stream_index) >= pos)
+            return 1;
+    return 0;
+}
+
+/**
+ * Get the DTS of the first access unit that a read from *pos returns with
+ * one, the first of an MPU.
+ *
+ * The timestamps of what follows *pos may have been sent in front of it. The
+ * input in front of *pos is then read for them, from further back each time,
+ * and the read from *pos is done again. A search needs that only at the end
+ * of the input, as a later unit serves it as well.
+ *
+ * @param[in,out] pos the position to search from; set to that of the access
+ *                    unit found
+ * @param pos_limit   the position from which no further packet is read
+ * @param exact       nonzero if the unit at *pos itself is wanted; the first
+ *                    read then keeps the reference time the caller set
+ * @return the DTS, or AV_NOPTS_VALUE if none was found
+ */
+static int64_t read_timestamp(AVFormatContext *s, int stream_index,
+                              int64_t *pos, int64_t pos_limit, int exact)
+{
+    TLVContext *tlv   = s->priv_data;
+    AVPacket   *pkt   = av_packet_alloc();
+    int64_t     first = ffformatcontext(s)->data_offset;
+    int64_t     ts    = AV_NOPTS_VALUE;
+    int         flags = tlv->parse_flags;
+
+    if (!pkt)
+        return AV_NOPTS_VALUE;
+    tlv->resync_size = MAX_RESYNC;
+    /* like the duration scan, the search must not change the stream set */
+    tlv->parse_flags = flags | MMTP_PARSE_SCAN;
+
+    for (int64_t back = 0; ts == AV_NOPTS_VALUE && back <= MAX_SEARCH_BACK;
+         back = back ? 2 * back : SEARCH_BACK) {
+        int64_t from = FFMAX(*pos - back, first);
+        int     ret  = 0, untimed = 0;
+
+        if (avio_seek(s->pb, from, SEEK_SET) < 0)
+            break;
+        tlv->last_pos = -1;
+        reset_flows(s, 1);
+        /* at the start of the input a read has the time origin for a
+         * reference */
+        if (back || !exact)
+            set_reference_time(s, from <= first ? tlv->first_pts : AV_NOPTS_VALUE);
+
+        if (back) {
+            while (next_pos(s) < *pos) {
+                ret = mmttlv_read_packet(s, pkt);
+                if (ret < 0 && ret != AVERROR_INVALIDDATA)
+                    break;
+                av_packet_unref(pkt);
+            }
+            /* what was read stays known; the units start at *pos, as after
+             * a seek to it */
+            if (avio_seek(s->pb, *pos, SEEK_SET) < 0)
+                break;
+            tlv->last_pos = -1;
+            reset_flows(s, 1);
+        }
+
+        while (next_pos(s) < pos_limit && !((back || exact) && untimed)) {
+            ret = mmttlv_read_packet(s, pkt);
+            if (ret == AVERROR_INVALIDDATA)
+                continue;
+            if (ret < 0)
+                break;
+            if (pkt->pos >= *pos &&
+                (stream_index < 0 || pkt->stream_index == stream_index)) {
+                if (pkt->dts != AV_NOPTS_VALUE && !(exact && pkt->pos > *pos)) {
+                    *pos = pkt->pos;
+                    ts   = pkt->dts;
+                    av_packet_unref(pkt);
+                    break;
+                }
+                untimed = 1;
+            }
+            av_packet_unref(pkt);
+            untimed |= untimed_from(s, stream_index, *pos);
+        }
+        untimed |= untimed_from(s, stream_index, *pos);
+        if (!untimed)
+            break;
+        /* a search reads back only at the end of the input */
+        if (!back && !exact && ret != AVERROR_EOF &&
+            next_pos(s) < avio_size(s->pb))
+            break;
+        /* nothing precedes the start of the input, but the first read may
+         * have met the timestamps after the unit */
+        if (back && from <= first)
+            break;
+    }
+    av_packet_free(&pkt);
+    tlv->resync_size = RESYNC_WINDOW;
+    tlv->parse_flags = flags;
+    return ts;
+}
+
+/** Get the DTS of an access unit for ff_seek_frame_binary(). */
+static int64_t mmttlv_read_timestamp(AVFormatContext *s, int stream_index,
+                                     int64_t *pos, int64_t pos_limit)
+{
+    return read_timestamp(s, stream_index, pos, pos_limit, 0);
+}
+
+/**
+ * The time a DTS of a stream stands for, for set_reference_time().
+ *
+ * @return the time, or AV_NOPTS_VALUE if it is not known
+ */
+static int64_t reference_time(const TLVContext *tlv, const AVStream *st,
+                              int64_t dts)
+{
+    if (tlv->first_pts == AV_NOPTS_VALUE || dts == AV_NOPTS_VALUE)
+        return AV_NOPTS_VALUE;
+    return av_sat_add64(tlv->first_pts,
+                        av_rescale_q(dts, st->time_base, AV_TIME_BASE_Q));
+}
+
+/**
+ * Seek with ff_seek_frame_binary() and tell the parsers the time it landed
+ * on.
+ */
+static int mmttlv_read_seek(AVFormatContext *s, int stream_index,
+                            int64_t target_ts, int flags)
+{
+    TLVContext *tlv = s->priv_data;
+    AVStream   *st  = s->streams[stream_index];
+    int         ret = ff_seek_frame_binary(s, stream_index, target_ts, flags);
+    int64_t     pos = avio_tell(s->pb);
+    int64_t     dts = ret < 0 ? AV_NOPTS_VALUE : ffstream(st)->cur_dts;
+    int64_t     ret64;
+
+    /* the time the search landed on, if it did */
+    set_reference_time(s, reference_time(tlv, st, dts));
+    if (ret < 0)
+        return ret;
+    /* Later probes of the search may have pushed the timestamps of the unit
+     * it landed on out of the parsers' caches: read it again, with what
+     * precedes it if needed. */
+    if (read_timestamp(s, stream_index, &(int64_t){ pos },
+                       INT64_MAX, 1) == AV_NOPTS_VALUE) {
+        /* damaged input: land on the first unit a read from there returns */
+        dts = read_timestamp(s, stream_index, &pos, INT64_MAX, 0);
+        if (dts == AV_NOPTS_VALUE)
+            return AVERROR_INVALIDDATA;
+        avpriv_update_cur_dts(s, st, dts);
+    }
+    ret64 = avio_seek(s->pb, pos, SEEK_SET);
+    if (ret64 < 0)
+        return ret64;
+    set_reference_time(s, reference_time(tlv, st, dts));
+    /* the caller reads from there, as after any move of the input */
+    tlv->last_pos     = -1;
+    tlv->resync_size  = MAX_RESYNC;
+    tlv->resync_fails = 0;
+    reset_flows(s, 1);
+    return 0;
+}
+
 const FFInputFormat ff_mmttlv_demuxer = {
     .p.name         = "mmttlv",
     .p.long_name    = NULL_IF_CONFIG_SMALL("MMT/TLV (MPEG Media Transport over ITU-R BT.1869 TLV)"),
-    .p.flags        = AVFMT_SHOW_IDS,
+    .p.flags        = AVFMT_SHOW_IDS | AVFMT_NOBINSEARCH | AVFMT_NOGENSEARCH,
     .priv_data_size = sizeof(TLVContext),
     .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
     .read_probe     = mmttlv_probe,
     .read_header    = mmttlv_read_header,
     .read_packet    = mmttlv_read_packet,
     .read_close     = mmttlv_read_close,
+    .read_timestamp = mmttlv_read_timestamp,
+    .read_seek      = mmttlv_read_seek,
 };
