@@ -957,6 +957,27 @@ verbose level.
 Default is disabled.
 @end table
 
+@section mmttlv
+
+MMT/TLV demuxer. It reads the streams of Japanese 4K and 8K satellite
+broadcasting (ARIB STD-B60): MPEG Media Transport (MMT, ISO/IEC 23008-1)
+carried over UDP in TLV packets (ITU-R BT.1869, also specified in ARIB
+STD-B32). Recordings are commonly named @file{.mmts}, a naming convention
+rather than part of these standards.
+
+TLV packets carry IPv4, IPv6 and header compressed IP packets. Each MMT
+package of a UDP flow becomes a program, whose id is the service_id as in
+MPEG-TS, or one above 0xFFFF if the package has none or the id is taken. The
+id of a stream is its packet_id. Streams, timestamps and languages come
+from the ARIB STD-B60 signalling: the MMT package table and the MPU timestamp
+descriptors.
+Timestamps are made to start near zero; the wall-clock time they are counted
+from is exported as @code{start_time_realtime}.
+
+HEVC video and AAC audio in LATM are read; the AAC frames get LOAS headers.
+IPv4 packets with compressed headers, MMTP version 1 packets (the QoS header),
+FEC repair packets and scrambled payloads are skipped.
+
 @section mov/mp4/3gp
 
 Demuxer for Quicktime File Format & ISO/IEC Base Media File Format (ISO/IEC 14496-12 or MPEG-4 Part 12, ISO/IEC 15444-12 or JPEG 2000 Part 12).
