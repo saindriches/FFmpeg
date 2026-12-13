@@ -112,6 +112,8 @@ typedef struct MMTPStream {
 
     int      ttml_tmd;         ///< ARIB time control mode, -1 if unknown
     int      ttml_compressed;  ///< ARIB compression type, nonzero if compressed
+    int64_t  ttml_reference;   ///< ARIB reference start time in microseconds
+                               ///< since the Unix epoch, or AV_NOPTS_VALUE
 
     struct MMTPStream *next;   ///< next stream of the flow
 } MMTPStream;

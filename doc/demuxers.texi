@@ -973,6 +973,13 @@ from the ARIB STD-B60 signalling: the MMT package table and the MPU timestamp
 descriptors.
 Timestamps are made to start near zero; the wall-clock time they are counted
 from is exported as @code{start_time_realtime}.
+The program title, description and language come from the MH-EIT, the service
+name and provider from the MH-SDT, and the audio track titles and the default
+track from the MH-audio component descriptors. Where the time codes of the
+subtitle documents of a stream count from a reference time, it is exported in
+UTC as the @code{reference_start_time} tag of the stream and as packet
+metadata of each document. Changes during the recording are signalled as
+metadata updates.
 
 HEVC video, AAC audio in LATM and ARIB TTML subtitles are read; the AAC frames
 get LOAS headers. A subtitle document that the signalling does not time with

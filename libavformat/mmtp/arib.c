@@ -20,6 +20,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <string.h>
+
 #include "libavcodec/bytestream.h"
 #include "libavutil/crc.h"
 #include "libavutil/dict.h"
@@ -34,16 +36,25 @@ enum {
     M2_SECTION_MESSAGE_ID = 0x8000,
 };
 
+/* table_id, ARIB STD-B60 Table 4-8 */
+enum {
+    MH_EIT_PF_ACTUAL_TABLE_ID = 0x8B,
+    MH_SDT_ACTUAL_TABLE_ID    = 0x9F,
+};
+
 /* descriptor_tag, ARIB STD-B60 Table 4-10 */
 enum {
     VIDEO_COMPONENT_DESCRIPTOR        = 0x8010,
     MH_AUDIO_COMPONENT_DESCRIPTOR     = 0x8014,
+    MH_SERVICE_DESCRIPTOR             = 0x8019,
     MH_DATA_COMPONENT_DESCRIPTOR      = 0x8020,
     MPU_EXTENDED_TIMESTAMP_DESCRIPTOR = 0x8026,
+    MH_SHORT_EVENT_DESCRIPTOR         = 0xF001,
 };
 
 /* time control modes (TMD), ARIB STD-B60 Table 9-7 */
 enum {
+    TMD_REFERENCE_START_TIME = 0x2,
     TMD_MPU_TIMESTAMP_ORIGIN = 0x3,
     TMD_MPU_TIMESTAMP        = 0x8,
 };
@@ -76,16 +87,42 @@ static int descriptor_body(GetByteContext *gbc, GetByteContext *body)
     return 0;
 }
 
+/**
+ * Set a metadata entry, or delete it when value is NULL.
+ *
+ * @param value with AV_DICT_DONT_STRDUP_VAL in flags it is taken over in all
+ *              cases
+ * @return 1 if the entry changed, 0 if not, or a negative error code
+ */
+static int update_metadata(AVDictionary **meta, const char *key, char *value,
+                           int flags)
+{
+    const AVDictionaryEntry *cur = av_dict_get(*meta, key, NULL, 0);
+    int                      ret;
+
+    if (cur ? value && !strcmp(cur->value, value) : !value) {
+        if (flags & AV_DICT_DONT_STRDUP_VAL)
+            av_free(value);
+        return 0;
+    }
+    ret = av_dict_set(meta, key, value, flags);
+    return ret < 0 ? ret : 1;
+}
+
 /** Set the language of a stream from its ISO 639-2 code. */
 static int set_language(AVStream *st, GetByteContext *gbc)
 {
     char language[4];
+    int  ret;
 
     if (bytestream2_get_bytes_left(gbc) < 3)
         return AVERROR_INVALIDDATA;
     bytestream2_get_bufferu(gbc, language, 3);
     language[3] = '\0';
-    return av_dict_set(&st->metadata, "language", language, 0);
+    ret = update_metadata(&st->metadata, "language", language, 0);
+    if (ret > 0)
+        st->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
+    return FFMIN(ret, 0);
 }
 
 /**
@@ -106,7 +143,8 @@ static int parse_mh_audio_component_descriptor(MMTPStream *ms, GetByteContext *d
 {
     AVStream *st = ms->st;
     unsigned  stream_content, stream_type, flags;
-    int       ret;
+    char     *title = NULL;
+    int       ret, text_length;
 
     if (bytestream2_get_bytes_left(d) < 10)
         return AVERROR_INVALIDDATA;
@@ -131,7 +169,19 @@ static int parse_mh_audio_component_descriptor(MMTPStream *ms, GetByteContext *d
         ff_mmtp_set_codec(ms, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_AAC);
     else if (stream_content == STREAM_CONTENT_ALS)
         ff_mmtp_set_codec(ms, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_MP4ALS);
-    return 0;
+
+    st->disposition &= ~AV_DISPOSITION_DEFAULT;
+    if (flags & 0x40)                                 // main_component_flag
+        st->disposition |= AV_DISPOSITION_DEFAULT;
+
+    text_length = bytestream2_get_bytes_left(d);
+    if (text_length > 0 && !(title = av_strndup(d->buffer, text_length)))
+        return AVERROR(ENOMEM);
+    /* the title can change from one event to the next */
+    if ((ret = update_metadata(&st->metadata, "title", title,
+                               AV_DICT_DONT_STRDUP_VAL)) > 0)
+        st->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
+    return FFMIN(ret, 0);
 }
 
 /** Parse an Additional_Arib_Subtitle_Info(), ARIB STD-B60 Table 9-3. */
@@ -158,6 +208,38 @@ static int parse_additional_arib_subtitle_info(MMTPContext *ctx, MMTPStream *ms,
         if (bytestream2_get_bytes_left(d) < 4)
             return AVERROR_INVALIDDATA;
         bytestream2_skipu(d, 4);                      // start_mpu_sequence_number
+    }
+    ms->ttml_reference = AV_NOPTS_VALUE;
+    if (ms->ttml_tmd == TMD_REFERENCE_START_TIME) {
+        uint64_t ntp;
+
+        /* zero means that it is not known (RFC 4330), and a time before
+         * 1970 is not that of a broadcast */
+        if (bytestream2_get_bytes_left(d) < 9)
+            return AVERROR_INVALIDDATA;
+        ntp = bytestream2_get_be64u(d);
+        bytestream2_skipu(d, 1);                      // its leap indicator
+        if (ntp && ff_mmtp_ntp_time(ntp) >= 0)
+            ms->ttml_reference = ff_mmtp_ntp_time(ntp);
+    }
+    if (!(ctx->parse_flags & MMTP_PARSE_SCAN)) {
+        AVDictionary *tmp       = NULL;
+        char         *reference = NULL;
+
+        if (ms->ttml_reference != AV_NOPTS_VALUE) {
+            ret = ff_dict_set_timestamp(&tmp, "reference_start_time",
+                                        ms->ttml_reference);
+            if (ret < 0)
+                return ret;
+            reference = av_dict_get(tmp, "reference_start_time", NULL, 0)->value;
+        }
+        ret = update_metadata(&ms->st->metadata, "reference_start_time",
+                              reference, 0);
+        av_dict_free(&tmp);
+        if (ret < 0)
+            return ret;
+        if (ret > 0)
+            ms->st->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
     }
 
     if (format == 0 && !ms->ttml_compressed)
@@ -279,6 +361,227 @@ int ff_mmtp_arib_parse_asset_descriptor(MMTPContext *ctx, MMTPStream *ms,
     }
 }
 
+/**
+ * Find the program of a service, to set its metadata.
+ *
+ * @param scan whether a scan for timestamps may set this metadata too
+ * @return the program, or NULL if there is none or a scan is to leave it alone
+ */
+static AVProgram *metadata_program(MMTPContext *ctx, int service_id, int scan)
+{
+    if (ctx->parse_flags & MMTP_PARSE_SCAN && !scan)
+        return NULL;
+    return ff_mmtp_find_program(ctx, service_id);
+}
+
+/**
+ * Parse an MH-short event descriptor, ARIB STD-B60 Table 7-45: the language,
+ * name and text of the event, as program metadata.
+ */
+static int parse_mh_short_event_descriptor(MMTPContext *ctx, AVProgram *program,
+                                           GetByteContext *gbc)
+{
+    AVDictionary **meta = &program->metadata;
+    GetByteContext d;
+    char           language[4];
+    char          *name, *text;
+    unsigned       length;
+    int            ret, changed;
+
+    bytestream2_skipu(gbc, 2);
+    length = bytestream2_get_be16u(gbc);
+    if (bytestream2_get_bytes_left(gbc) < length)
+        return AVERROR_INVALIDDATA;
+    bytestream2_init(&d, gbc->buffer, length);
+    bytestream2_skipu(gbc, length);
+
+    if (bytestream2_get_bytes_left(&d) < 4)
+        return AVERROR_INVALIDDATA;
+    bytestream2_get_bufferu(&d, language, 3);
+    language[3] = '\0';
+    length = bytestream2_get_byteu(&d);
+    if (bytestream2_get_bytes_left(&d) < length + 2)
+        return AVERROR_INVALIDDATA;
+    name = av_strndup(d.buffer, length);
+    bytestream2_skipu(&d, length);
+    length = bytestream2_get_be16u(&d);
+    if (!name)
+        return AVERROR(ENOMEM);
+    if (bytestream2_get_bytes_left(&d) < length) {
+        av_free(name);
+        return AVERROR_INVALIDDATA;
+    }
+    text = av_strndup(d.buffer, length);
+    if (!text) {
+        av_free(name);
+        return AVERROR(ENOMEM);
+    }
+
+    /* the present event is replaced when it ends */
+    if ((ret = update_metadata(meta, "language", language, 0)) < 0) {
+        av_free(name);
+        av_free(text);
+        return ret;
+    }
+    changed = ret;
+    if ((ret = update_metadata(meta, "title", name, AV_DICT_DONT_STRDUP_VAL)) < 0) {
+        av_free(text);
+        return ret;
+    }
+    changed |= ret;
+    if ((ret = update_metadata(meta, "description", text, AV_DICT_DONT_STRDUP_VAL)) < 0)
+        return ret;
+    if (changed | ret)
+        ctx->s->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+    return 0;
+}
+
+/**
+ * Parse an MH-EIT, ARIB STD-B60 Table 7-18: the present event of a service of
+ * this flow gives its program the language, title and description.
+ */
+static int parse_mh_eit(MMTPContext *ctx, GetByteContext *gbc)
+{
+    AVProgram *program;
+    unsigned   service_id, flags, section_number;
+
+    if (bytestream2_get_bytes_left(gbc) < 11)
+        return AVERROR_INVALIDDATA;
+    service_id     = bytestream2_get_be16u(gbc);
+    flags          = bytestream2_get_byteu(gbc);      // version, current_next_indicator
+    section_number = bytestream2_get_byteu(gbc);
+    /* last_section_number .. last_table_id */
+    bytestream2_skipu(gbc, 7);
+    /* the event is that of the place read, which a scan is away from */
+    if (section_number != 0 || !(flags & 1) ||
+        !(program = metadata_program(ctx, service_id, 0)))
+        return 0;
+
+    while (bytestream2_get_bytes_left(gbc) > 0) {
+        GetByteContext d;
+        unsigned       length;
+
+        /* event_id, start_time, duration, running_status .. loop length */
+        if (bytestream2_get_bytes_left(gbc) < 12)
+            return AVERROR_INVALIDDATA;
+        bytestream2_skipu(gbc, 10);
+        length = bytestream2_get_be16u(gbc) & 0xFFF;
+        if (bytestream2_get_bytes_left(gbc) < length)
+            return AVERROR_INVALIDDATA;
+        bytestream2_init(&d, gbc->buffer, length);
+        bytestream2_skipu(gbc, length);
+
+        while (bytestream2_get_bytes_left(&d) > 0) {
+            int ret;
+
+            if (bytestream2_get_bytes_left(&d) < 4)
+                return AVERROR_INVALIDDATA;
+            if (bytestream2_peek_be16u(&d) == MH_SHORT_EVENT_DESCRIPTOR)
+                ret = parse_mh_short_event_descriptor(ctx, program, &d);
+            else
+                ret = ff_mmtp_skip_descriptor(ctx, &d);
+            if (ret < 0)
+                return ret;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Parse an MH-service descriptor, ARIB STD-B60 Table 7-69: the provider and
+ * the name of the service, as the program metadata MPEG-TS has for them.
+ */
+static int parse_mh_service_descriptor(MMTPContext *ctx, AVProgram *program,
+                                       GetByteContext *gbc)
+{
+    static const char *const keys[] = { "service_provider", "service_name" };
+    GetByteContext d;
+    const uint8_t *text[FF_ARRAY_ELEMS(keys)];
+    unsigned       length[FF_ARRAY_ELEMS(keys)];
+    int            ret;
+
+    if ((ret = descriptor_body(gbc, &d)) < 0)
+        return ret;
+
+    bytestream2_skip(&d, 1);                          // service_type
+    /* read both names before setting either */
+    for (int i = 0; i < FF_ARRAY_ELEMS(keys); i++) {
+        if (bytestream2_get_bytes_left(&d) < 1)
+            return AVERROR_INVALIDDATA;
+        length[i] = bytestream2_get_byteu(&d);
+        if (bytestream2_get_bytes_left(&d) < length[i])
+            return AVERROR_INVALIDDATA;
+        text[i] = d.buffer;
+        bytestream2_skipu(&d, length[i]);
+    }
+    for (int i = 0; i < FF_ARRAY_ELEMS(keys); i++) {
+        char *value = NULL;
+
+        if (length[i]) {
+            value = av_strndup(text[i], length[i]);
+            if (!value)
+                return AVERROR(ENOMEM);
+        }
+        ret = update_metadata(&program->metadata, keys[i], value,
+                              AV_DICT_DONT_STRDUP_VAL);
+        if (ret < 0)
+            return ret;
+        if (ret > 0)
+            ctx->s->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+    }
+    return 0;
+}
+
+/**
+ * Parse an MH-SDT, ARIB STD-B60 Table 7-23, of this TLV stream: the entries
+ * of the services of this flow.
+ */
+static int parse_mh_sdt(MMTPContext *ctx, GetByteContext *gbc)
+{
+    if (bytestream2_get_bytes_left(gbc) < 8)
+        return AVERROR_INVALIDDATA;
+    bytestream2_skipu(gbc, 2);                        // tlv_stream_id
+    if (!(bytestream2_get_byteu(gbc) & 1))            // current_next_indicator
+        return 0;
+    /* section_number .. reserved_future_use */
+    bytestream2_skipu(gbc, 5);
+
+    while (bytestream2_get_bytes_left(gbc) > 0) {
+        AVProgram     *program;
+        GetByteContext d;
+        unsigned       service_id, length;
+
+        /* service_id, EIT flags, running_status .. loop length */
+        if (bytestream2_get_bytes_left(gbc) < 5)
+            return AVERROR_INVALIDDATA;
+        service_id = bytestream2_get_be16u(gbc);
+        bytestream2_skipu(gbc, 1);
+        length = bytestream2_get_be16u(gbc) & 0xFFF;
+        if (bytestream2_get_bytes_left(gbc) < length)
+            return AVERROR_INVALIDDATA;
+        bytestream2_init(&d, gbc->buffer, length);
+        bytestream2_skipu(gbc, length);
+        /* the service is the same wherever in the file the table is read */
+        program = metadata_program(ctx, service_id, 1);
+        if (!program)
+            continue;
+
+        while (bytestream2_get_bytes_left(&d) > 0) {
+            int ret;
+
+            if (bytestream2_get_bytes_left(&d) < 3)
+                return AVERROR_INVALIDDATA;
+            if (bytestream2_peek_be16u(&d) == MH_SERVICE_DESCRIPTOR)
+                ret = parse_mh_service_descriptor(ctx, program, &d);
+            else
+                ret = ff_mmtp_skip_descriptor(ctx, &d);
+            if (ret < 0)
+                return ret;
+        }
+    }
+    return 0;
+}
+
 /* STD-B60 Table 6-8: a list of header extensions. Type 0x0001 (Table 6-9)
  * holds the scramble control bits of STD-B61: 10 or 11 if scrambled. */
 int ff_mmtp_arib_is_scrambled(GetByteContext *gbc)
@@ -301,8 +604,9 @@ int ff_mmtp_arib_is_scrambled(GetByteContext *gbc)
 /* M2 section message: one MPEG-2 style section with a CRC_32 */
 int ff_mmtp_arib_parse_message(MMTPContext *ctx, GetByteContext *gbc)
 {
+    GetByteContext table;
     const uint8_t *section;
-    unsigned       length, section_length;
+    unsigned       length, section_length, table_id;
 
     if (bytestream2_peek_be16u(gbc) != M2_SECTION_MESSAGE_ID)
         return 0;
@@ -313,6 +617,7 @@ int ff_mmtp_arib_parse_message(MMTPContext *ctx, GetByteContext *gbc)
     if (length < 3 || bytestream2_get_bytes_left(gbc) < length)
         return AVERROR_INVALIDDATA;
     section        = gbc->buffer;
+    table_id       = section[0];
     section_length = AV_RB16(section + 1) & 0xFFF;
     if (section_length < 4 || section_length + 3 > length)
         return AVERROR_INVALIDDATA;
@@ -320,7 +625,39 @@ int ff_mmtp_arib_parse_message(MMTPContext *ctx, GetByteContext *gbc)
                section, section_length + 3))
         return AVERROR_INVALIDDATA;
     ff_mmtp_set_flavor(ctx, MMTP_FLAVOR_ARIB);
+
+    /* tables of a service that has no program yet are ignored */
+    bytestream2_init(&table, section + 3, section_length - 4);
+    if (table_id == MH_EIT_PF_ACTUAL_TABLE_ID)
+        return parse_mh_eit(ctx, &table);
+    if (table_id == MH_SDT_ACTUAL_TABLE_ID)
+        return parse_mh_sdt(ctx, &table);
     return 0;
+}
+
+/**
+ * Give a TTML document its reference time as packet metadata: the stream tag
+ * is that of the place read last, which is ahead of buffered packets.
+ */
+static int add_reference(AVPacket *pkt, int64_t time)
+{
+    AVDictionary *dict = NULL;
+    uint8_t      *data;
+    size_t        size;
+    int           ret;
+
+    ret = ff_dict_set_timestamp(&dict, "reference_start_time", time);
+    if (ret < 0)
+        return ret;
+    data = av_packet_pack_dictionary(dict, &size);
+    av_dict_free(&dict);
+    if (!data)
+        return AVERROR(ENOMEM);
+    ret = av_packet_add_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA,
+                                  data, size);
+    if (ret < 0)
+        av_free(data);
+    return ret;
 }
 
 /* Subtitle MFU, ARIB STD-B60 Table 9-1 */
@@ -330,7 +667,7 @@ int ff_mmtp_arib_parse_subtitle_mfu(MMTPContext *ctx, MMTPStream *ms,
     unsigned subsample_number, last_subsample_number, flags;
     uint32_t data_size;
     int64_t  time;
-    int      length_ext;
+    int      length_ext, ret;
 
     if (bytestream2_get_bytes_left(gbc) < 7)
         return AVERROR_INVALIDDATA;
@@ -357,5 +694,8 @@ int ff_mmtp_arib_parse_subtitle_mfu(MMTPContext *ctx, MMTPStream *ms,
     /* The other modes time a document by its own time codes or not at all:
      * the time it was sent keeps it in its place among the access units. */
     time = ff_mmtp_delivery_time(ctx, ms);
-    return ff_mmtp_queue_packet(ctx, ms, gbc, data_size, time, time);
+    ret  = ff_mmtp_queue_packet(ctx, ms, gbc, data_size, time, time);
+    if (ret < 0 || ms->ttml_reference == AV_NOPTS_VALUE)
+        return ret;
+    return add_reference(&ctx->queue->tail->pkt, ms->ttml_reference);
 }

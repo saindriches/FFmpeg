@@ -268,6 +268,7 @@ static MMTPStream *get_stream(MMTPContext *ctx, uint16_t packet_id,
     ms->pos       = -1;
     ms->untimed_pos = -1;
     ms->ttml_tmd  = -1;
+    ms->ttml_reference = AV_NOPTS_VALUE;
     ms->next      = ctx->streams;
     ctx->streams  = ms;
     return ms;
@@ -1688,6 +1689,7 @@ void ff_mmtp_reset_state(MMTPContext *ctx, int seek)
         ms->in_sample         = 0;
         ms->pos               = -1;
         ms->untimed_pos       = -1;
+        ms->ttml_reference    = AV_NOPTS_VALUE;
         ms->au_open           = 0;
         ms->au_size           = 0;
         ms->nal_open          = 0;
