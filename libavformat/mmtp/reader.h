@@ -45,6 +45,8 @@ enum MMTPFlavor {
 #define MMTP_MAX_AU                    0x100
 /** Packages of one flow that get a program, a bound for damaged input */
 #define MMTP_MAX_PACKAGES              8
+/** AU index for a packet timed with the MPU presentation time as such */
+#define MMTP_AU_MPU_TIME               INT_MAX
 
 /** The presentation time of one MPU, from an MPU timestamp descriptor. */
 typedef struct MMTPTimestamp {
@@ -107,6 +109,9 @@ typedef struct MMTPStream {
     int64_t  au_pos;           ///< position of the AU being assembled
     int64_t  pos;              ///< position of the data unit being read
 
+    int      ttml_tmd;         ///< ARIB time control mode, -1 if unknown
+    int      ttml_compressed;  ///< ARIB compression type, nonzero if compressed
+
     struct MMTPStream *next;   ///< next stream of the flow
 } MMTPStream;
 
@@ -132,10 +137,12 @@ struct MMTPContext {
     int              warned_scrambled;   ///< scrambled media was reported
     int              warned_version1;    ///< MMTP version 1 was reported
     int              warned_assemblers;  ///< the assembler limit was reported
+    int64_t          ref_time;           ///< see ff_mmtp_set_reference_time()
 
     /* valid for the duration of one ff_mmtp_parse_packet() call */
     uint16_t current_pid;      ///< packet_id of the packet
     uint8_t  is_rap;           ///< its RAP flag
+    uint32_t timestamp;        ///< delivery time, a short-format NTP timestamp
     int64_t  pos;              ///< position of its carrier packet
     int      parse_flags;      ///< MMTP_PARSE_*
 };
@@ -185,6 +192,33 @@ static inline int64_t ff_mmtp_ntp_time(uint64_t ntp)
     return ntp >> 63 ? time : time + (INT64_C(1000000) << 32);
 }
 
+/**
+ * Delivery time of the packet being parsed, in the stream time base,
+ * completed against MMTPContext.ref_time.
+ *
+ * @return the time, or AV_NOPTS_VALUE as long as there is no reference
+ */
+int64_t ff_mmtp_delivery_time(const MMTPContext *ctx, const MMTPStream *ms);
+
+/**
+ * Queue a packet holding size bytes of gbc, timestamped with pts/dts.
+ *
+ * @return 0 on success, a negative error code on failure
+ */
+int ff_mmtp_queue_packet(MMTPContext *ctx, MMTPStream *ms,
+                         GetByteContext *gbc, int size,
+                         int64_t pts, int64_t dts);
+
+/**
+ * Queue a packet holding size bytes of gbc as access unit au of the current
+ * MPU. It is held while the timestamps of the MPU are not known.
+ *
+ * @param au decoding order index, -1 for no timestamps, or MMTP_AU_MPU_TIME
+ * @return 0 on success, a negative error code on failure
+ */
+int ff_mmtp_queue_au(MMTPContext *ctx, MMTPStream *ms,
+                     GetByteContext *gbc, int size, int au);
+
 /* ARIB STD-B60, implemented in arib.c */
 
 /** Parse an MPT asset descriptor in the ARIB private range (0x8000 and up). */
@@ -202,5 +236,9 @@ int ff_mmtp_arib_parse_message(MMTPContext *ctx, GetByteContext *gbc);
  * payload as scrambled.
  */
 int ff_mmtp_arib_is_scrambled(GetByteContext *gbc);
+
+/** Parse an ARIB subtitle MFU and queue the TTML document it carries. */
+int ff_mmtp_arib_parse_subtitle_mfu(MMTPContext *ctx, MMTPStream *ms,
+                                    GetByteContext *gbc);
 
 #endif /* AVFORMAT_MMTP_READER_H */

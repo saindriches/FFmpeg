@@ -60,7 +60,8 @@ enum {
 #define UDP_PROTOCOL 17
 #define NTP_PORT     123
 
-/* a bound on what the input can make the demuxer keep */
+/* bounds on what the input can make the demuxer keep */
+#define MAX_HELD     32
 #define MAX_FLOWS    256
 
 /* bytes one resync() call searches: more for the first packet after the
@@ -91,6 +92,8 @@ typedef struct TLVContext {
     int        next_flow_id;     ///< counts the flows of uncompressed IP packets
     PacketList queue;            ///< packets the flows have completed
     int64_t    queue_end;        ///< input position after the queued packets
+    PacketList held;             ///< timed subtitles read before the origin
+    int        nb_held;          ///< packets in held, at most MAX_HELD
 
     int64_t  last_pos;           ///< start of the next TLV packet, -1 to resync
     int64_t  peek_pos;           ///< position of the header in peek, -1 if none
@@ -342,6 +345,8 @@ static void reset_flows(AVFormatContext *s)
     for (TLVFlow *flow = tlv->flows; flow; flow = flow->next)
         ff_mmtp_reset_state(flow->mmtp);
     ff_packet_list_free(&tlv->queue);
+    ff_packet_list_free(&tlv->held);
+    tlv->nb_held = 0;
     tlv->flushed = 0;
 }
 
@@ -641,17 +646,42 @@ static void set_origin(AVFormatContext *s, const AVPacket *pkt)
 }
 
 /**
- * Read a packet and take the time origin from the first timed one: MMT
- * presentation times are absolute, and the streams are to start near zero.
+ * Read a packet and take the time origin from the first timed one, so that
+ * the absolute MMT times start near zero. Subtitles can be timed long before
+ * the media: those read before audio or video are held back, and give the
+ * origin only when MAX_HELD are held or the input ends.
  */
 static int read_timed(AVFormatContext *s, AVPacket *pkt)
 {
     TLVContext *tlv = s->priv_data;
-    int         ret = read_queued(s, pkt);
+    int         ret;
 
-    if (ret >= 0 && tlv->first_pts == AV_NOPTS_VALUE && pkt->pts != AV_NOPTS_VALUE)
-        set_origin(s, pkt);
-    return ret;
+    for (;;) {
+        if (tlv->held.head && tlv->first_pts != AV_NOPTS_VALUE) {
+            tlv->nb_held--;
+            return ff_packet_list_get(&tlv->held, pkt);
+        }
+        ret = read_queued(s, pkt);
+        /* only subtitles were timed; the scan limit at open is no end */
+        if (ret == AVERROR_EOF && tlv->held.head &&
+            !(tlv->read_limit && next_pos(s) >= tlv->read_limit)) {
+            set_origin(s, &tlv->held.head->pkt);
+            continue;
+        }
+        if (ret < 0 || tlv->first_pts != AV_NOPTS_VALUE || pkt->pts == AV_NOPTS_VALUE)
+            return ret;
+        if (s->streams[pkt->stream_index]->codecpar->codec_type !=
+            AVMEDIA_TYPE_SUBTITLE) {
+            set_origin(s, pkt);
+            return 0;
+        }
+        if ((ret = ff_packet_list_put(&tlv->held, pkt, NULL, 0)) < 0) {
+            av_packet_unref(pkt);
+            return ret;
+        }
+        if (++tlv->nb_held >= MAX_HELD)
+            set_origin(s, &tlv->held.head->pkt);
+    }
 }
 
 /** Read a packet and count its timestamps from the time origin. */
@@ -675,18 +705,29 @@ static int mmttlv_read_packet(AVFormatContext *s, AVPacket *pkt)
     return 0;
 }
 
+/** Call ff_mmtp_set_reference_time() for every flow. */
+static void set_reference_time(AVFormatContext *s, int64_t time)
+{
+    TLVContext *tlv = s->priv_data;
+
+    for (TLVFlow *flow = tlv->flows; flow; flow = flow->next)
+        ff_mmtp_set_reference_time(flow->mmtp, time);
+}
+
 /**
- * Read from pos to the end of the file for the durations: a stream gets the
- * distance from its first timestamp to its latest one. No streams are
- * created.
+ * Read from pos to the end of the file for the durations: an audio or video
+ * stream gets the distance from its first timestamp to its latest one. No
+ * streams are created.
  *
- * @param pos_limit the size of the file
- * @param first     the first timestamp of each stream, nb_first entries
- * @return the latest timestamp in AV_TIME_BASE units, counted from the time
- *         origin, or AV_NOPTS_VALUE
+ * @param pos_limit   the size of the file
+ * @param first       the first timestamp of each stream, nb_first entries
+ * @param[in,out] sub the latest subtitle timestamp, which may be far from
+ *                    the media
+ * @return the latest audio or video timestamp, or AV_NOPTS_VALUE; both are
+ *         in AV_TIME_BASE units, counted from the time origin
  */
 static int64_t scan_end_time(AVFormatContext *s, int64_t pos, int64_t pos_limit,
-                             const int64_t *first, int nb_first)
+                             const int64_t *first, int nb_first, int64_t *sub)
 {
     TLVContext *tlv   = s->priv_data;
     AVPacket   *pkt   = av_packet_alloc();
@@ -701,6 +742,7 @@ static int64_t scan_end_time(AVFormatContext *s, int64_t pos, int64_t pos_limit,
     tlv->resync_size = MAX_RESYNC;
     tlv->parse_flags = flags | MMTP_PARSE_SCAN;
     reset_flows(s);
+    set_reference_time(s, AV_NOPTS_VALUE);
 
     /* through the end of the file, where the last access units come out; a
      * file that is growing is read up to the size it had */
@@ -720,10 +762,15 @@ static int64_t scan_end_time(AVFormatContext *s, int64_t pos, int64_t pos_limit,
             int       i  = pkt->stream_index;
             int64_t   ts = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q);
 
-            end = FFMAX(end, ts);       // AV_NOPTS_VALUE is the least value
-            if (i < nb_first && first[i] != AV_NOPTS_VALUE && pkt->pts > first[i])
-                st->duration = FFMAX(st->duration,
-                                     av_sat_sub64(pkt->pts, first[i]));
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+                *sub = FFMAX(*sub, ts);
+            } else {
+                end = FFMAX(end, ts);   // AV_NOPTS_VALUE is the least value
+                if (i < nb_first && first[i] != AV_NOPTS_VALUE &&
+                    pkt->pts > first[i])
+                    st->duration = FFMAX(st->duration,
+                                         av_sat_sub64(pkt->pts, first[i]));
+            }
         }
         av_packet_unref(pkt);
     }
@@ -777,6 +824,8 @@ static int mmttlv_read_header(AVFormatContext *s)
         return pos;
     tlv->last_pos = -1;
     reset_flows(s);
+    /* the pass above left the time of where it ended as the reference */
+    set_reference_time(s, AV_NOPTS_VALUE);
     nb_first = s->nb_streams;
     pkt      = av_packet_alloc();
     first    = av_malloc_array(nb_first, sizeof(*first));
@@ -787,9 +836,10 @@ static int mmttlv_read_header(AVFormatContext *s)
     }
     /* the first timestamp of each stream: AV_NOPTS_VALUE until its first
      * packet, INT64_MAX if that one has none */
-    for (int i = 0; i < nb_first; i++)
+    for (int i = 0; i < nb_first; i++) {
         first[i] = AV_NOPTS_VALUE;
-    left = nb_first;
+        left    += s->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE;
+    }
     tlv->read_limit = av_sat_add64(start, s->probesize);
     while (tlv->first_pts == AV_NOPTS_VALUE || left > 0) {
         int i;
@@ -802,7 +852,7 @@ static int mmttlv_read_header(AVFormatContext *s)
         i = pkt->stream_index;
         if (i < nb_first && first[i] == AV_NOPTS_VALUE) {
             first[i] = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : INT64_MAX;
-            left--;
+            left    -= s->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE;
         }
         av_packet_unref(pkt);
     }
@@ -816,12 +866,12 @@ static int mmttlv_read_header(AVFormatContext *s)
     /* a short tail first, a longer one if it had no timestamp after the
      * origin */
     if (tlv->first_pts != AV_NOPTS_VALUE && (file_size = avio_size(s->pb)) > 0) {
-        int64_t end = AV_NOPTS_VALUE;
+        int64_t end = AV_NOPTS_VALUE, sub = AV_NOPTS_VALUE;
         int     known = 0;
 
         for (int64_t tail = TAIL_SCAN_MIN; tail <= TAIL_SCAN_MAX; tail *= 4) {
             end = scan_end_time(s, FFMAX(start, file_size - tail), file_size,
-                                first, nb_first);
+                                first, nb_first, &sub);
             if (end > 0 || tail >= file_size - start)
                 break;
         }
@@ -829,6 +879,8 @@ static int mmttlv_read_header(AVFormatContext *s)
          * streams; if no stream has one, count from the origin */
         for (int i = 0; i < nb_first; i++)
             known |= s->streams[i]->duration != AV_NOPTS_VALUE;
+        if (end == AV_NOPTS_VALUE)
+            end = sub;
         if (!known && end > 0)
             s->duration = end;
     }
@@ -839,6 +891,8 @@ rewind:
         return pos;
     tlv->last_pos = -1;
     reset_flows(s);
+    /* at the start of the input the reference time is the time origin */
+    set_reference_time(s, tlv->first_pts);
     return 0;
 }
 
@@ -853,6 +907,7 @@ static int mmttlv_read_close(AVFormatContext *s)
     }
     tlv->flows = NULL;
     ff_packet_list_free(&tlv->queue);
+    ff_packet_list_free(&tlv->held);
     av_freep(&tlv->buf);
     return 0;
 }

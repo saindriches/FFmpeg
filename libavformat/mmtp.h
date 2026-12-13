@@ -88,6 +88,18 @@ int ff_mmtp_flush(MMTPContext *ctx);
  */
 void ff_mmtp_reset_state(MMTPContext *ctx);
 
+/**
+ * Set the time that the 32-bit delivery times of the MMTP packet headers,
+ * which wrap every 18.2 hours, are completed against. It follows the MPU
+ * presentation times as they are read, so it has to be set when the input
+ * was moved.
+ *
+ * @param time microseconds since the Unix epoch, or AV_NOPTS_VALUE if it is
+ *             not known: delivery times then give no timestamps until an MPU
+ *             presentation time is read
+ */
+void ff_mmtp_set_reference_time(MMTPContext *ctx, int64_t time);
+
 /** Free a parser and set *ctx to NULL. */
 void ff_mmtp_parse_close(MMTPContext **ctx);
 

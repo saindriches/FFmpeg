@@ -70,8 +70,9 @@ enum {
  * an audio MPU of three AAC frames lasts 64 ms */
 #define MAX_TIMESTAMP_DESCRIPTORS   64
 
-/* An AAC frame has at most 8191 bytes. An access unit larger than an
- * uncompressed 8K picture is not one. */
+/* An AAC frame has at most 8191 bytes, and TTML documents are a few
+ * kilobytes. An access unit larger than an uncompressed 8K picture is not
+ * one. */
 #define MAX_MFU_SIZE                (1 << 20)
 #define MAX_AU_SIZE                 (64 << 20)
 
@@ -265,6 +266,7 @@ static MMTPStream *get_stream(MMTPContext *ctx, uint16_t packet_id,
     ms->st        = st;
     ms->packet_id = packet_id;
     ms->pos       = -1;
+    ms->ttml_tmd  = -1;
     ms->next      = ctx->streams;
     ctx->streams  = ms;
     return ms;
@@ -323,7 +325,8 @@ void *ff_mmtp_timestamp_slot(void *array, int *nb, size_t elem_size,
  * Parse an MPU timestamp descriptor, ARIB STD-B60 Table 7-31: the presentation
  * time of the first AU, in presentation order, of each MPU it lists.
  */
-static int parse_mpu_timestamp_descriptor(MMTPStream *ms, GetByteContext *gbc)
+static int parse_mpu_timestamp_descriptor(MMTPContext *ctx, MMTPStream *ms,
+                                          GetByteContext *gbc)
 {
     GetByteContext d;
     unsigned       length;
@@ -343,6 +346,7 @@ static int parse_mpu_timestamp_descriptor(MMTPStream *ms, GetByteContext *gbc)
 
         if (!ntp)   // not known (RFC 4330, 3)
             continue;
+        ctx->ref_time = time;
         /* also for an MPU with a lower number than the one being read: the
          * numbers may start again at 0 (ARIB TR-B39 Vol. 4, 34.1.3.2) */
         slot = ff_mmtp_timestamp_slot(&ms->timestamps, &ms->nb_timestamps,
@@ -368,6 +372,21 @@ static int64_t mpu_presentation_time(const MMTPStream *ms, uint32_t mpu_seq)
             return av_rescale(ms->timestamps[i].presentation_time,
                               tb.den, 1000000LL * tb.num);
     return AV_NOPTS_VALUE;
+}
+
+int64_t ff_mmtp_delivery_time(const MMTPContext *ctx, const MMTPStream *ms)
+{
+    const AVRational tb = ms->st->time_base;
+    int64_t          ref, time;
+
+    if (ctx->ref_time == AV_NOPTS_VALUE)
+        return AV_NOPTS_VALUE;
+    /* in units of 1 / 65536 s since 1900, like the timestamp, which is the
+     * low 32 bits of the time nearest to the reference */
+    ref  = av_rescale(ctx->ref_time + (int64_t)NTP_OFFSET_US, 1 << 16, 1000000);
+    time = ref + (int32_t)(ctx->timestamp - (uint32_t)ref);
+    time = av_rescale(time, 1000000, 1 << 16) - (int64_t)NTP_OFFSET_US;
+    return av_rescale(time, tb.den, 1000000LL * tb.num);
 }
 
 /**
@@ -402,7 +421,7 @@ static int mpu_timed(const MMTPStream *ms)
  * descriptor (the first AU in presentation order) and the MPU extended
  * timestamp descriptor (ARIB STD-B60 Table 7-82).
  *
- * @param au       its index in decoding order
+ * @param au       its index in decoding order, or MMTP_AU_MPU_TIME
  * @param[out] pts AV_NOPTS_VALUE if it is not known
  * @param[out] dts AV_NOPTS_VALUE if it is not known
  */
@@ -416,6 +435,10 @@ static void au_timestamps(MMTPStream *ms, uint32_t mpu_seq, int au,
     time = mpu_presentation_time(ms, mpu_seq);
     if (time == AV_NOPTS_VALUE)
         return;
+    if (au == MMTP_AU_MPU_TIME) {
+        *pts = *dts = time;
+        return;
+    }
     ext = find_ext_timestamp(ms, mpu_seq);
     if (!ext) {
         if (!au && ms->st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
@@ -502,7 +525,7 @@ static int parse_asset_descriptor(MMTPContext *ctx, MMTPStream *ms,
         return AVERROR_INVALIDDATA;
     tag = bytestream2_peek_be16u(gbc);
     if (tag == MPU_TIMESTAMP_DESCRIPTOR)
-        return parse_mpu_timestamp_descriptor(ms, gbc);
+        return parse_mpu_timestamp_descriptor(ctx, ms, gbc);
     if (tag >= 0x8000 && ctx->flavor == MMTP_FLAVOR_ARIB)
         return ff_mmtp_arib_parse_asset_descriptor(ctx, ms, gbc);
     return ff_mmtp_skip_descriptor(ctx, gbc);
@@ -606,7 +629,8 @@ void ff_mmtp_set_codec(MMTPStream *ms, enum AVMediaType type, enum AVCodecID id)
     ffstream(ms->st)->need_parsing = id == AV_CODEC_ID_HEVC ||
                                      id == AV_CODEC_ID_AAC_LATM ?
                                      AVSTREAM_PARSE_HEADERS : AVSTREAM_PARSE_NONE;
-    ms->supported = id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_AAC_LATM;
+    ms->supported = id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_AAC_LATM ||
+                    id == AV_CODEC_ID_TTML;
 }
 
 /**
@@ -725,6 +749,11 @@ static int parse_mmt_package_table(MMTPContext *ctx, GetByteContext *gbc)
              * descriptor can still name another coding */
             if (ms && ms->st->codecpar->codec_id == AV_CODEC_ID_NONE)
                 ff_mmtp_set_codec(ms, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_AAC_LATM);
+            break;
+        case MKTAG('s', 't', 'p', 'p'):
+            ms = get_stream(ctx, packet_id, service_id, AVMEDIA_TYPE_SUBTITLE);
+            if (ms)
+                ms->st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
             break;
         default:
             continue;
@@ -1062,6 +1091,17 @@ static int put_packet(MMTPStream *ms, PacketList *list, AVPacket *pkt,
     return ret;
 }
 
+int ff_mmtp_queue_packet(MMTPContext *ctx, MMTPStream *ms,
+                         GetByteContext *gbc, int size,
+                         int64_t pts, int64_t dts)
+{
+    int ret = new_packet(ctx->pkt, NULL, 0, gbc, size);
+
+    if (ret < 0)
+        return ret;
+    return put_packet(ms, ctx->queue, ctx->pkt, pts, dts);
+}
+
 /**
  * Queue pkt as an access unit of the current MPU. AUs whose MPU timestamps
  * are not known yet are held, at most MMTP_MAX_AU of them, until an MPT
@@ -1070,7 +1110,7 @@ static int put_packet(MMTPStream *ms, PacketList *list, AVPacket *pkt,
  * extrapolate its timestamps.
  *
  * @param pkt taken over, also on failure
- * @param au  its index in decoding order, or -1 for no timestamps
+ * @param au  its index in decoding order, MMTP_AU_MPU_TIME, or -1 for no timestamps
  */
 static int queue_au(MMTPContext *ctx, MMTPStream *ms, AVPacket *pkt, int au)
 {
@@ -1099,6 +1139,16 @@ static int queue_au(MMTPContext *ctx, MMTPStream *ms, AVPacket *pkt, int au)
     }
     ms->was_timed |= pts != AV_NOPTS_VALUE || dts != AV_NOPTS_VALUE;
     return put_packet(ms, ctx->queue, pkt, pts, dts);
+}
+
+int ff_mmtp_queue_au(MMTPContext *ctx, MMTPStream *ms,
+                     GetByteContext *gbc, int size, int au)
+{
+    int ret = new_packet(ctx->pkt, NULL, 0, gbc, size);
+
+    if (ret < 0)
+        return ret;
+    return queue_au(ctx, ms, ctx->pkt, au);
 }
 
 /**
@@ -1326,7 +1376,10 @@ static int nal_data_unit(MMTPContext *ctx, MMTPStream *ms, FragmentAssembler *fr
     return AVERROR_INVALIDDATA;
 }
 
-/** Consume one whole MFU: each AAC frame gets a LOAS header. */
+/**
+ * Consume one whole MFU: each AAC frame gets a LOAS header, and TTML goes to
+ * the ARIB part.
+ */
 static int consume_mfu(MMTPContext *ctx, GetByteContext *gbc, int64_t pos)
 {
     MMTPStream *ms = find_stream(ctx, ctx->current_pid);
@@ -1351,6 +1404,8 @@ static int consume_mfu(MMTPContext *ctx, GetByteContext *gbc, int64_t pos)
             return ret;
         return queue_au(ctx, ms, ctx->pkt, ms->au_index_lost ? -1 : au);
     }
+    case AV_CODEC_ID_TTML:
+        return ff_mmtp_arib_parse_subtitle_mfu(ctx, ms, gbc);
     }
     return 0;
 }
@@ -1520,6 +1575,7 @@ MMTPContext *ff_mmtp_parse_open(AVFormatContext *s, int flow_id,
     }
     ctx->s          = s;
     ctx->flow_id    = flow_id;
+    ctx->ref_time   = AV_NOPTS_VALUE;
     ctx->queue      = queue;
     return ctx;
 }
@@ -1561,7 +1617,7 @@ int ff_mmtp_parse_packet(MMTPContext *ctx, const uint8_t *buf, int size,
     bytestream2_skipu(&gbc, 1);
     payload_type     = bytestream2_get_byteu(&gbc) & 0x3F;
     ctx->current_pid = bytestream2_get_be16u(&gbc);
-    bytestream2_skipu(&gbc, 4);                       // timestamp
+    ctx->timestamp   = bytestream2_get_be32u(&gbc);
     seq_num          = bytestream2_get_be32u(&gbc);
     ctx->pos         = pos;
     ctx->parse_flags = flags;
@@ -1625,6 +1681,11 @@ void ff_mmtp_reset_state(MMTPContext *ctx)
         ms->au_size           = 0;
         ms->nal_open          = 0;
     }
+}
+
+void ff_mmtp_set_reference_time(MMTPContext *ctx, int64_t time)
+{
+    ctx->ref_time = time;
 }
 
 void ff_mmtp_parse_close(MMTPContext **pctx)

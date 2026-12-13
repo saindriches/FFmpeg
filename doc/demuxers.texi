@@ -974,9 +974,11 @@ descriptors.
 Timestamps are made to start near zero; the wall-clock time they are counted
 from is exported as @code{start_time_realtime}.
 
-HEVC video and AAC audio in LATM are read; the AAC frames get LOAS headers.
-IPv4 packets with compressed headers, MMTP version 1 packets (the QoS header),
-FEC repair packets and scrambled payloads are skipped.
+HEVC video, AAC audio in LATM and ARIB TTML subtitles are read; the AAC frames
+get LOAS headers. A subtitle document that the signalling does not time with
+the MPU timestamps gets the time it was sent. IPv4 packets with compressed
+headers, MMTP version 1 packets (the QoS header), FEC repair packets,
+scrambled payloads and subtitle documents compressed as EXI are skipped.
 
 @section mov/mp4/3gp
 
