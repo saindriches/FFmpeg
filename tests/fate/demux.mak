@@ -91,6 +91,18 @@ fate-mkv-1242: CMD = framecrc -i $(TARGET_SAMPLES)/mkv/1242-small.mkv -c copy -f
 FATE_SAMPLES_DEMUX-$(call CRC, MLV) += fate-mlv-demux
 fate-mlv-demux: CMD = crc -i $(TARGET_SAMPLES)/mlv/M19-0333-cut.MLV -c copy
 
+FATE_FFPROBE_DEMUX-$(call DEMDEC, MMTTLV, HEVC AAC_LATM, EXTRACT_EXTRADATA_BSF) += fate-mmttlv-demux
+fate-mmttlv-demux: CMD = ffprobe_demux $(TARGET_SAMPLES)/mmt/b111-colorbars.mmts -show_programs
+
+# Where seeks land: on the last key picture, back on the first, and on the
+# one before a time between the second and the third.
+FATE_FFPROBE_DEMUX-$(call DEMDEC, MMTTLV, HEVC AAC_LATM, EXTRACT_EXTRADATA_BSF) += fate-mmttlv-seek
+fate-mmttlv-seek: CMD = run ffprobe$(PROGSSUF)$(EXESUF) -read_intervals 1.2%+\#4,0.3%+\#4,0.8%+\#4 -show_entries packet=stream_index,pts,dts,pos,flags -print_format compact $(TARGET_SAMPLES)/mmt/b111-colorbars.mmts
+
+# Documents in two ARIB TTML streams, captions and superimposed text.
+FATE_FFPROBE_DEMUX-$(call DEMDEC, MMTTLV, HEVC AAC_LATM, EXTRACT_EXTRADATA_BSF) += fate-mmttlv-ttml
+fate-mmttlv-ttml: CMD = ffprobe_demux $(TARGET_SAMPLES)/mmt/b101-ttml.mmts -show_programs
+
 FATE_SAMPLES_DEMUX-$(call FRAMECRC, MOV) += fate-mov-mp3-demux
 fate-mov-mp3-demux: CMD = framecrc -i $(TARGET_SAMPLES)/mpegaudio/packed_maindata.mp3.mp4 -c copy
 
